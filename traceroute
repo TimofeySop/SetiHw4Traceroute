@@ -11,8 +11,9 @@ from scapy.layers.inet import IP, TCP, UDP, ICMP
 from scapy.layers.inet6 import (
     IPv6,
     ICMPv6EchoRequest,
-    ICMPv6TimeExceeded,
     ICMPv6DestUnreach,
+    ICMPv6TimeExceeded,
+    ICMPv6EchoReply,
 )
 from scapy.sendrecv import sr1
 
@@ -40,6 +41,7 @@ def whois_query(server, query):
                 response.extend(data)
 
             return response.decode(errors="replace")
+
     except (socket.timeout, OSError):
         return None
 
@@ -154,6 +156,10 @@ class Prober:
 
     def reached_destination_or_unreachable(self, response):
         if response.haslayer(ICMP) and response[ICMP].type == 3:
+            return True
+        if response.haslayer(ICMPv6TimeExceeded):
+            return False
+        if response.haslayer(ICMPv6EchoReply):
             return True
         if response.haslayer(ICMPv6DestUnreach):
             return True
