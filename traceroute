@@ -1,205 +1,224 @@
 #!/usr/bin/env python3
 
-import socket
 import argparse
-import re
 import ipaddress
-from scapy.layers.inet import IP, TCP, UDP, ICMP, TCPerror, UDPerror, ICMPerror
-from scapy.sendrecv import send, sr1
+import re
+import socket
+import time
 
 from scapy.config import conf
+from scapy.layers.inet import IP, TCP, UDP, ICMP
+from scapy.layers.inet6 import (
+    IPv6,
+    ICMPv6EchoRequest,
+    ICMPv6TimeExceeded,
+    ICMPv6DestUnreach,
+)
+from scapy.sendrecv import sr1
+
 conf.verb = 0
 
-class InvalidUserActionError(ValueError):
-    """Raised when user tries to do an invalid action"""
-    pass
 
-def get_source_ip(dst_ip):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+class InvalidUserActionError(ValueError):
+    """Raised when the user requests an unsupported action."""
+
+
+ASN_CACHE = {}
+
+
+def whois_query(server, query):
     try:
-        s.connect((dst_ip, 80))
-        src_ip = s.getsockname()[0]
-    finally:
-        s.close()
-    return src_ip
+        with socket.create_connection((server, 43), timeout=4) as sock:
+            sock.settimeout(4)
+            sock.sendall((query + "\r\n").encode("ascii"))
+
+            response = bytearray()
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                response.extend(data)
+
+            return response.decode(errors="replace")
+    except (socket.timeout, OSError):
+        return None
 
 
 def get_asn(ip):
+    ip = str(ip).split("%", 1)[0]
+
     try:
-        ipaddress.ip_address(ip)
+        address = ipaddress.ip_address(ip)
     except ValueError:
         return None
 
-    def whois_query(server, query):
-        try:
-            with socket.create_connection((server, 43), timeout=3) as sock:
-                sock.sendall((query + "\r\n").encode())
-
-                response = b""
-
-                while True:
-                    data = sock.recv(4096)
-                    if not data:
-                        break
-                    response += data
-
-                return response.decode(errors="replace")
-
-        except (socket.timeout, OSError):
-            return None
+    ip = str(address)
+    if ip in ASN_CACHE:
+        return ASN_CACHE[ip]
 
     iana_response = whois_query("whois.iana.org", ip)
-
     if not iana_response:
+        ASN_CACHE[ip] = None
         return None
 
     match = re.search(
-        r"^refer:\s*(\S+)",
+        r"^\s*(?:refer|whois):\s*(\S+)",
         iana_response,
-        re.MULTILINE | re.IGNORECASE
+        re.MULTILINE | re.IGNORECASE,
     )
-
     if not match:
+        ASN_CACHE[ip] = None
         return None
 
     server = match.group(1)
 
-    response = whois_query(server, ip)
-    if not response:
-        return None
+    query = f"n + {ip}" if "arin.net" in server.lower() else ip
+    response = whois_query(server, query)
 
-    patterns = [
+    patterns = (
         r"^\s*origin:\s*(AS\d+)",
         r"^\s*OriginAS:\s*(AS\d+)",
         r"^\s*originas:\s*(AS\d+)",
-    ]
-
-    for pattern in patterns:
-        match = re.search(
-            pattern,
-            response,
-            re.MULTILINE | re.IGNORECASE
-        )
-
-        if match:
-            return match.group(1).upper()
-
-    response = whois_query(
-        server,
-        f"-T route,route6 {ip}"
     )
 
-    if response:
+    def find_origin(text):
+        if not text:
+            return None
         for pattern in patterns:
-            match = re.search(
-                pattern,
-                response,
-                re.MULTILINE | re.IGNORECASE
-            )
+            result = re.search(pattern, text, re.MULTILINE | re.IGNORECASE)
+            if result:
+                return result.group(1).upper()
+        return None
 
-            if match:
-                return match.group(1).upper()
+    asn = find_origin(response)
 
-    return None
+    if not asn:
+        route_type = "route6" if address.version == 6 else "route"
+        route_response = whois_query(server, f"-T {route_type} {ip}")
+        asn = find_origin(route_response)
+
+    ASN_CACHE[ip] = asn
+    return asn
+
 
 class Prober:
     def __init__(self, timeout, port, max_requests, verbose, ip, proto):
         self.timeout = timeout
-        if port == -1:
-            if proto == "tcp":
-                self.port = 443
-            elif proto == "udp":
-                self.port = 33434
-        else:
-            self.port = port
+        self.port = port if port is not None else (443 if proto == "tcp" else 33434)
         self.max_requests = max_requests
         self.verbose = verbose
-        self.max_requests = max_requests
-        self.verbose = verbose
-        self.ip = ip
+        self.destination = ipaddress.ip_address(ip)
+        self.ip = str(self.destination)
+        self.is_ipv6 = self.destination.version == 6
         self.proto = proto
-        self.source = get_source_ip(self.ip)
 
-    def log_hop(self, response, i):
-        asn = get_asn(response.src) if self.verbose else None
+    def log_hop(self, response, i, elapsed):
+        hop_ip = response.src
+        columns = [str(i), hop_ip]
 
         if self.verbose:
-            print(i, response.src, asn or "*")
+            asn = get_asn(hop_ip)
+            columns.append(asn or "*")
+
+        columns.append(f"{elapsed * 1000:.2f} ms")
+        print(" ".join(columns))
+
+    def log_timeout(self, i, elapsed):
+        columns = [str(i), "*"]
+        if self.verbose:
+            columns.append("*")
+        columns.append(f"{elapsed * 1000:.2f} ms")
+        print(" ".join(columns))
+
+    def make_packet(self, hop):
+        if self.is_ipv6:
+            packet = IPv6(dst=self.ip, hlim=hop)
         else:
-            print(i, response.src)
+            packet = IP(dst=self.ip, ttl=hop)
 
-    def send_packet(self):
+        source_port = 40000 + (hop % 20000)
+
         if self.proto == "tcp":
-            for i in range(1, self.max_requests):
-                packet = IP(src=self.source, dst=self.ip, ttl=i) / TCP(seq=i)
-                response = sr1(packet, timeout=self.timeout, verbose=False)
-                if response and response.haslayer(TCPerror):
-                    if response[TCPerror].seq == i:
-                        self.log_hop(response, i)
-                elif response and response.haslayer(TCP):
-                    rst_packet = IP(src=self.source, dst=self.ip, ttl=i) / TCP(flags="R")
-                    send(rst_packet)
-                    self.log_hop(response, i)
-                    break
-                else:
-                    print(i, "*")
+            packet /= TCP(sport=source_port, dport=self.port, flags="S", seq=hop)
         elif self.proto == "udp":
-            for i in range(1, self.max_requests):
-                packet = IP(src=self.source, dst=self.ip, ttl=i) / UDP(sport=1000+i, dport=self.port)
-                response = sr1(packet, timeout=self.timeout, verbose=False)
-                if response and response.haslayer(UDPerror):
-                    if response and response.haslayer(ICMP) and response[ICMP].type == 3:
-                        if response[UDPerror].sport == 1000 + i:
-                            self.log_hop(response, i)
-                            break
-
-                    if response[UDPerror].sport == 1000+i:
-                        self.log_hop(response, i)
-                elif response and response.haslayer(UDP):
-                    if response[UDP].dport == 1000+i:
-                        self.log_hop(response, i)
-                        break
-                    else:
-                        raise Exception("received udp response matching packet but not port")
-                else:
-                    print(i, "*")
-
+            packet /= UDP(sport=source_port, dport=self.port)
         elif self.proto == "icmp":
-            for i in range(1, self.max_requests):
-                packet = IP(src=self.source, dst=self.ip, ttl=i) / ICMP(id=1000, seq=i)
-                response = sr1(packet, timeout=self.timeout, verbose=False)
-                if response and response.haslayer(ICMPerror):
-                    if response[ICMPerror].id == 1000 and response[ICMPerror].seq == i:
-                        self.log_hop(response, i)
-                elif response and response.haslayer(ICMP):
-                    if response[ICMP].type == 0 and response[ICMP].id == 1000 and response[ICMP].seq == i:
-                        self.log_hop(response, i)
-                        break
-                else:
-                    print(i, "*")
+            if self.is_ipv6:
+                packet /= ICMPv6EchoRequest(id=1000, seq=hop)
+            else:
+                packet /= ICMP(id=1000, seq=hop)
         else:
             raise InvalidUserActionError("Only tcp, udp and icmp are supported")
 
+        return packet
+
+    def reached_destination_or_unreachable(self, response):
+        if response.haslayer(ICMP) and response[ICMP].type == 3:
+            return True
+        if response.haslayer(ICMPv6DestUnreach):
+            return True
+
+        try:
+            responder = ipaddress.ip_address(response.src.split("%", 1)[0])
+            return responder == self.destination
+        except (ValueError, AttributeError):
+            return False
+
+    def send_packets(self):
+        for i in range(1, self.max_requests + 1):
+            packet = self.make_packet(i)
+            start = time.monotonic()
+
+            response = sr1(packet, timeout=self.timeout, verbose=False)
+            elapsed = time.monotonic() - start
+
+            if response is None:
+                self.log_timeout(i, elapsed)
+                continue
+
+            self.log_hop(response, i, elapsed)
+
+            if self.reached_destination_or_unreachable(response):
+                break
 
 
-
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(prog='traceroute',
-                                    usage='traceroute [OPTIONS] IP_ADDRESS {tcp|udp|icmp}')
-    parser.add_argument("-t", default=2, type=int)
-    parser.add_argument("-p", type=int, default=-1)
-    parser.add_argument("-n", default=100000, type=int)
-    parser.add_argument("-v", action='store_true')
-
-    parser.add_argument("ip_addr")
-    parser.add_argument("proto")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        prog="traceroute",
+        usage="traceroute [OPTIONS] IP_ADDRESS {tcp|udp|icmp}",
+    )
+    parser.add_argument("-t", default=2.0, type=float,
+                        help="timeout in seconds (default: 2)")
+    parser.add_argument("-p", type=int, default=None,
+                        help="destination port for TCP or UDP")
+    parser.add_argument("-n", default=30, type=int,
+                        help="maximum number of hops (default: 30)")
+    parser.add_argument("-v", action="store_true",
+                        help="show the origin autonomous system for each hop")
+    parser.add_argument("ip_addr", help="IPv4 or IPv6 address")
+    parser.add_argument("proto", choices=("tcp", "udp", "icmp"))
 
     args = parser.parse_args()
 
-    print(args.t, args.p, args.n, args.v, args.ip_addr, args.proto)
+    if args.t <= 0:
+        parser.error("-t must be greater than 0")
+    if args.n <= 0:
+        parser.error("-n must be greater than 0")
+    if args.p is not None and not 1 <= args.p <= 65535:
+        parser.error("-p must be between 1 and 65535")
+    if args.p is not None and args.proto == "icmp":
+        parser.error("-p can only be used with tcp or udp")
 
-    prober = Prober(args.t, args.p, args.n, args.v, args.ip_addr, args.proto)
+    try:
+        ipaddress.ip_address(args.ip_addr)
+    except ValueError:
+        parser.error("IP_ADDRESS must be a valid IPv4 or IPv6 address")
 
-    prober.send_packet()
+    prober = Prober(
+        args.t, args.p, args.n, args.v, args.ip_addr, args.proto
+    )
 
-
+    try:
+        prober.send_packets()
+    except PermissionError:
+        parser.exit(1, "Permission denied: run this program with sudo.\n")
